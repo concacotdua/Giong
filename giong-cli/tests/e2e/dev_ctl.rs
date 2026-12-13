@@ -50,6 +50,17 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Tells giong dev the address the service binds, in `.env.example` (which
+/// the service itself never reads). With it a start counts once the service
+/// accepts there. Without an address it counts once the program has been up
+/// for a moment, listening or not: where the system checks every new program
+/// before its first run (macOS, about 0.3 s on some machines), it is not yet.
+/// A test that sends a request the moment giong dev says "serving" names the
+/// address. Call it before the runner starts, which reads the file once.
+fn known_address(dir: &TempDir, port: u16) {
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+}
+
 /// `giong dev <words>` in the project, isolated from this machine's runners.
 fn dev(dir: &TempDir, words: &[&str], port: u16) -> Run {
     let mut run = giong(["dev"]);
@@ -392,6 +403,7 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     let dir = project("devctl-fail");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
+    known_address(&dir, port);
     // The address tells giong dev which port is the service's, to name who
     // holds it (this std-only service binds it itself).
     let listen = format!("127.0.0.1:{port}");
@@ -584,6 +596,7 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     let dir = project("devctl-same");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
+    known_address(&dir, port);
     dev(&dir, &["--background"], port).run().expect_code(0);
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
@@ -910,7 +923,7 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
     // With its address known, the start counts only once the service
     // accepts there, which one that panics never does, however slowly the
     // machine starts it (#861).
-    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+    known_address(&dir, port);
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
@@ -928,6 +941,16 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
 /// is still up after the moment that counts as started for a program
 /// without an address, but it has not started. `--background` waits for
 /// it to exit and returns the panic (#861).
+///
+/// That is about a panic giong dev has read by that moment. Where the
+/// system holds a new program back before its first run, the program can
+/// reach main only after its start counted: giong dev then says "serving"
+/// first and "exited" a moment later, a known limit of a service without an
+/// address (#908), and there is nothing here to check. macOS does that on
+/// some machines, for about 0.3 s and longer when busy, and at every start:
+/// cargo writes the program as a new file at each build there, also when
+/// nothing changed. The program prints when its main begins, which is set
+/// against the time of the runner's `ready` event to tell the two apart.
 #[test]
 fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     if !has_command("dev")
@@ -939,7 +962,10 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    let now = std::time::SystemTime::now();\n    \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
+         eprintln!(\"main began at {}\", at.as_millis());\n    \
+         let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
@@ -948,6 +974,46 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
+    if out.code() == 0 {
+        // The start counted. The program ends by itself two seconds after
+        // its panic; then its output and the runner's events say which of
+        // the two came first.
+        wait_failed(&dir, port, "exited");
+        let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+        let ready = runner
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .filter(|v| v["event"] == "ready")
+            .filter_map(|v| v["time"].as_u64())
+            .next_back();
+        let began = service
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|ms| ms.parse::<u64>().ok())
+            .next_back();
+        let (Some(ready), Some(began)) = (ready, began) else {
+            panic!(
+                "the start counted, and the logs do not say when:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
+                out.dump()
+            );
+        };
+        // A panic printed a tenth of a second before the start counted was
+        // there to be read.
+        assert!(
+            began + 100 > ready,
+            "giong dev counted the start {} ms after the program's main thread began and \
+             panicked:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
+            ready - began,
+            out.dump()
+        );
+        eprintln!(
+            "the system held the program back: its main began {} ms after the start counted \
+             (#908); nothing to check",
+            began.saturating_sub(ready)
+        );
+        return;
+    }
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert!(
         out.stdout.contains("E2E_NEEDED is not set"),
@@ -976,7 +1042,7 @@ fn a_main_panic_caught_before_the_bind_still_starts() {
         ),
     );
     let port = free_port();
-    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+    known_address(&dir, port);
     let out = dev(&dir, &["--background", "--ready-timeout", "20"], port).run();
     assert_eq!(out.code(), 0, "{}", out.dump());
     assert!(answers(port));
@@ -1136,6 +1202,7 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     let dir = project("devctl-wait");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
+    known_address(&dir, port);
     dev(&dir, &["--background"], port).run().expect_code(0);
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
@@ -1202,6 +1269,7 @@ fn wait_ends_at_its_timeout_with_a_coded_error() {
          std::thread::sleep(std::time::Duration::from_secs(20));\n    }\n}\n",
     );
     let port = free_port();
+    known_address(&dir, port);
     dev(&dir, &["--background"], port).run().expect_code(0);
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
