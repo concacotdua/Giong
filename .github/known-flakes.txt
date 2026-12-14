@@ -6,7 +6,6 @@
 #
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
-949 dev_ctl::the_next_start_starts_the_database_that_stop_stopped
 858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover
 945 large_transfer_is_intact_in_both_directions
 945 readers_that_stop_reading_hold_a_bounded_amount_of_memory
