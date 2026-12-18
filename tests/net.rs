@@ -51,6 +51,60 @@ fn allow_open_files(needed: u64) {
     }
 }
 
+/// Sends that find room in the socket at once still let the other tasks
+/// of the worker run: a task sending in a loop yields. (On Windows such a
+/// send ends inside its call and reports nothing to the completion port.)
+#[test]
+fn sends_that_find_room_in_a_loop_let_other_tasks_run() {
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = peer.accept().unwrap();
+        let mut sink = Vec::new();
+        s.read_to_end(&mut sink).unwrap();
+        sink.len()
+    });
+    giong::block_on(async move {
+        let ticks = Rc::new(std::cell::Cell::new(0u32));
+        let ticker = giong::spawn({
+            let ticks = ticks.clone();
+            async move {
+                loop {
+                    ticks.set(ticks.get() + 1);
+                    giong::yield_now().await;
+                }
+            }
+        });
+        let c = TcpStream::connect(addr).await.unwrap();
+        let mut buf = vec![7u8; 64];
+        for _ in 0..2_000 {
+            let (res, b) = c.write_all(buf).await;
+            res.unwrap();
+            buf = b;
+        }
+        ticker.abort();
+        assert!(
+            ticks.get() >= 5,
+            "only {} ticks during 2,000 sends",
+            ticks.get()
+        );
+        // Sends dropped at their first poll, some of them while the budget
+        // is spent and they have not started: none is left behind.
+        for _ in 0..300 {
+            drop(timeout(Duration::ZERO, c.write_all(vec![7u8; 64])).await);
+        }
+        timeout(Duration::from_secs(5), async {
+            while giong::observe::worker_stats().tracked_ops > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("dropped sends should be forgotten");
+    });
+    // Whatever of the dropped sends went out arrives after the 2,000.
+    assert!(reader.join().unwrap() >= 2_000 * 64);
+}
+
 fn listener() -> (TcpListener, SocketAddr) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
