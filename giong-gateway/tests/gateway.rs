@@ -1,15 +1,15 @@
 //! The gateway against mock engines on loopback: passthrough of both APIs,
 //! streamed and whole, translation for an engine that speaks only OpenAI's,
 //! model rewriting, slots and the queue, routing policies, engines that
-//! fail, cancellation, API keys, rate limits, and errors in each API's own
-//! form.
+//! fail, cancellation, API keys, rate limits, signed receipts, and errors
+//! in each API's own form.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
-use giong_gateway::{Backend, Engine, Gateway, Model, Policy};
+use giong_gateway::{Backend, Engine, Gateway, Model, Policy, Receipts};
 use giong_http::client::Client;
 use giong_http::{Body, Request, Response, Server};
 
@@ -1236,5 +1236,231 @@ fn a_served_gateway_shows_its_engines_to_giong_mcp() {
                 ),
             ]
         );
+    });
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn every_answer_gets_a_signed_receipt_that_verifies_offline() {
+    run(async {
+        // The ML-DSA-65 key of giong-tls's tests, written where the gateway
+        // reads it (no file of the repository is read at run time).
+        let dir = std::env::temp_dir().join(format!("giong-gw-receipts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("receipt-key.pem");
+        std::fs::write(
+            &key,
+            include_bytes!("../../giong-tls/tests/data/mldsa/client.key"),
+        )
+        .unwrap();
+        let log = dir.join("log");
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&engine(seen.clone()))))
+                .receipts(Receipts::new(&key, &log))
+                .build()
+                .unwrap(),
+        );
+        let chat = format!("{url}/v1/chat/completions");
+        let whole = r#"{"model":"m","prompt_tokens":7,"messages":[]}"#;
+        let streamed = r#"{"model":"m","stream":true,"prompt_tokens":5,"messages":[]}"#;
+        let a = post(&chat, whole).await;
+        let b = post(&chat, streamed).await;
+        assert_eq!((a.status(), b.status()), (200, 200));
+        let id = |r: &giong_http::client::Response| -> u64 {
+            r.header("giong-receipt").unwrap().parse().unwrap()
+        };
+        let (ia, ib) = (id(&a), id(&b));
+        assert_ne!(ia, ib);
+        let get = |n: String| {
+            let url = url.clone();
+            async move {
+                Client::new()
+                    .get(&format!("{url}/v1/receipts/{n}"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let public = std::fs::read(log.join("public-key.pem")).unwrap();
+        for (n, answer, input) in [(ia, &a, 7), (ib, &b, 5)] {
+            // Signed once a second: until then, a coded 404 that says when
+            // to ask again.
+            let r = loop {
+                let r = get(n.to_string()).await;
+                if r.status() == 200 {
+                    break r;
+                }
+                assert_eq!(r.status(), 404);
+                assert_eq!(r.header("giong-error"), Some("GIONG-E4417"));
+                assert_eq!(r.header("retry-after"), Some("1"));
+                giong::time::sleep(Duration::from_millis(100)).await;
+            };
+            let receipt = r.body().to_vec();
+            let said = giong_gateway::verify_receipt(&receipt, &public).unwrap();
+            assert!(said.starts_with(&format!("ok: receipt {n} ")), "{said}");
+            let v = giong_json::parse_bytes(&receipt).unwrap();
+            assert_eq!(v["model"].as_str(), Some("m"));
+            assert_eq!(v["status"].as_u64(), Some(200));
+            assert_eq!(v["input_tokens"].as_u64(), Some(input));
+            assert_eq!(v["output_tokens"].as_u64(), Some(1));
+            // The hash of exactly what the client got.
+            assert_eq!(
+                v["response_sha256"].as_str().unwrap(),
+                hex(&giong_tls::sibling::Sha256::digest(answer.body()))
+            );
+            // A receipt changed by one token no longer holds.
+            let text = String::from_utf8(receipt.clone()).unwrap();
+            let forged = text.replace("\"output_tokens\":1", "\"output_tokens\":2");
+            assert!(giong_gateway::verify_receipt(forged.as_bytes(), &public).is_err());
+        }
+        // The log has the batch, with both leaves.
+        let lines = std::fs::read_to_string(log.join("receipts.jsonl")).unwrap();
+        let leaves: usize = lines
+            .lines()
+            .map(|l| {
+                giong_json::parse_bytes(l.as_bytes()).unwrap()["count"]
+                    .as_u64()
+                    .unwrap() as usize
+            })
+            .sum();
+        assert_eq!(leaves, 2);
+        // A number never given out, and one that is no number.
+        for n in ["999", "x"] {
+            let r = get(n.into()).await;
+            assert_eq!(r.status(), 404);
+            assert_eq!(r.header("giong-error"), Some("GIONG-E4417"));
+        }
+        // A gateway started again on the same folder goes on after every
+        // number the first one gave: a number names one answer for good.
+        let batch_of = |receipt: &[u8]| giong_json::parse_bytes(receipt).unwrap()["batch"].as_u64();
+        let first_batch = batch_of(get(ib.to_string()).await.body()).unwrap();
+        let again = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&engine(seen.clone()))))
+                .receipts(Receipts::new(&key, &log))
+                .build()
+                .unwrap(),
+        );
+        let c = post(&format!("{again}/v1/chat/completions"), whole).await;
+        let ic = id(&c);
+        assert!(ic > ia.max(ib), "{ic} after {ia} and {ib}");
+        let r = loop {
+            let r = Client::new()
+                .get(&format!("{again}/v1/receipts/{ic}"))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == 200 {
+                break r;
+            }
+            assert_eq!(r.header("retry-after"), Some("1"));
+            giong::time::sleep(Duration::from_millis(100)).await;
+        };
+        giong_gateway::verify_receipt(r.body(), &public).unwrap();
+        assert!(batch_of(r.body()).unwrap() > first_batch);
+        // The first gateway's receipts are in the log, not in its memory.
+        let r = Client::new()
+            .get(&format!("{again}/v1/receipts/{ia}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!((r.status(), r.header("retry-after")), (404, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn an_answer_that_cannot_be_translated_still_counts_and_gets_no_receipt() {
+    run(async {
+        let dir =
+            std::env::temp_dir().join(format!("giong-gw-untranslated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("receipt-key.pem");
+        std::fs::write(
+            &key,
+            include_bytes!("../../giong-tls/tests/data/mldsa/client.key"),
+        )
+        .unwrap();
+        // An OpenAI-only engine whose answer has tokens and no choices.
+        let (e, _) = failing_engine(
+            200,
+            r#"{"id":"c1","usage":{"prompt_tokens":9,"completion_tokens":2}}"#,
+        );
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("t").backend(Backend::url(&e).engine(Engine::Mlx)))
+                .receipts(Receipts::new(&key, dir.join("log")))
+                .build()
+                .unwrap(),
+        );
+        let r = post(
+            &format!("{url}/v1/messages"),
+            r#"{"model":"t","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#,
+        )
+        .await;
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4410"));
+        assert_eq!(r.header("giong-receipt"), None);
+        let metrics = Client::new()
+            .get(&format!("{url}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(metrics.body()).unwrap().to_owned();
+        let has = |line: &str| assert!(text.contains(line), "no {line} in:\n{text}");
+        // The engine worked on it: its tokens and its time are counted.
+        has("giong_gateway_tokens_total{model=\"t\",kind=\"input\"} 9\n");
+        has("giong_gateway_tokens_total{model=\"t\",kind=\"output\"} 2\n");
+        has("giong_gateway_request_duration_seconds_count{model=\"t\"} 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn without_receipts_answers_carry_none_and_a_bad_key_is_refused() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&engine(seen.clone()))))
+                .build()
+                .unwrap(),
+        );
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("giong-receipt"), None);
+        let r = Client::new()
+            .get(&format!("{url}/v1/receipts/1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        // An ML-DSA-44 key is not the ML-DSA-65 key receipts are signed
+        // with; a missing file is no key at all.
+        let dir = std::env::temp_dir().join(format!("giong-gw-badkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key44 = dir.join("44.pem");
+        std::fs::write(
+            &key44,
+            include_bytes!("../../giong-tls/tests/data/mldsa/server.key"),
+        )
+        .unwrap();
+        for key in [key44, dir.join("missing.pem")] {
+            let e = Gateway::builder()
+                .model(Model::new("m").backend(Backend::url("http://127.0.0.1:9")))
+                .receipts(Receipts::new(&key, dir.join("log")))
+                .build()
+                .err()
+                .unwrap();
+            assert_eq!(e.code(), "GIONG-E4416", "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }
