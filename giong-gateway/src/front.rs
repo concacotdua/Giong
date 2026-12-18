@@ -16,7 +16,7 @@ use crate::health;
 use crate::launch::Phase;
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
-use crate::pool::Slot;
+use crate::pool::{Ask, Pool, Slot};
 use crate::receipts;
 use crate::scan;
 use crate::translate;
@@ -237,6 +237,12 @@ async fn forward(
         }
         None => None,
     };
+    // A fair queue orders by key, charging each its prompt's estimate when
+    // the request gets its slot.
+    let ask = Ask {
+        key,
+        tokens: limit::estimate(body.len()),
+    };
     let answered = answer(
         inner,
         model,
@@ -246,6 +252,7 @@ async fn forward(
         &scanned,
         name,
         &mut charge,
+        ask,
         started,
     )
     .await;
@@ -266,6 +273,32 @@ async fn forward(
     answered
 }
 
+/// A fair queue's charge for a request's prompt, made when the request got
+/// its slot: given back when dropped, unless the request came to an answer
+/// ([`Fare::keep`]).
+struct Fare<'a> {
+    pool: &'a Arc<Pool>,
+    ask: Ask,
+    kept: bool,
+}
+
+impl Fare<'_> {
+    /// The request has an answer: the charge stays, for the answer's end
+    /// to set right from the engine's usage.
+    fn keep(mut self) -> (Arc<Pool>, Ask) {
+        self.kept = true;
+        (self.pool.clone(), self.ask)
+    }
+}
+
+impl Drop for Fare<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.pool.refund(self.ask);
+        }
+    }
+}
+
 /// What the end of an answer settles: its rate limit charge, and its
 /// model's metrics (time to first byte, duration, tokens).
 pub(crate) struct Watch {
@@ -276,6 +309,8 @@ pub(crate) struct Watch {
     /// The answer's signed receipt, when the gateway gives them, and the
     /// status it records.
     receipt: Option<(receipts::Pending, u16)>,
+    /// A fair queue's pool, charged the answer's tokens for `ask`'s key.
+    fair: Option<(Arc<Pool>, Ask)>,
 }
 
 impl Watch {
@@ -292,8 +327,15 @@ impl Watch {
         if let Some(charge) = self.charge {
             charge.settle(usage.worked());
         }
+        let (computed, cached, output) = usage.parts();
+        if let Some((pool, ask)) = self.fair {
+            // Without a usage the estimate stands, and the answer counts
+            // nothing.
+            if usage.worked().is_some() {
+                pool.settle(ask, computed + cached, output);
+            }
+        }
         if let Some((receipt, status)) = self.receipt {
-            let (computed, cached, output) = usage.parts();
             receipt.finish(status, computed + cached, output);
         }
     }
@@ -341,6 +383,7 @@ async fn answer(
     scanned: &scan::Scanned,
     name: &str,
     charge: &mut Option<Charge>,
+    ask: Ask,
     started: Instant,
 ) -> Result<Response, Error> {
     let body = req.body();
@@ -351,9 +394,16 @@ async fn answer(
     let waited = Instant::now();
     let mut slot = model
         .pool
-        .take(prompt.as_ref(), inner.max_waiting, inner.max_wait)
+        .take_as(ask, prompt.as_ref(), inner.max_waiting, inner.max_wait)
         .await?;
     model.metrics.queue_wait.observe_duration(waited.elapsed());
+    // What a fair queue charged the key for that slot, given back unless
+    // the request comes to an answer.
+    let mut fare = model.pool.is_fair().then(|| Fare {
+        pool: &model.pool,
+        ask,
+        kept: false,
+    });
     // The engines tried and failed, when the request is sent again.
     let mut tried = Vec::new();
     let (answer, backend, translate) = loop {
@@ -381,7 +431,7 @@ async fn answer(
                         let left = inner.max_wait.saturating_sub(waited.elapsed());
                         slot = model
                             .pool
-                            .take(prompt.as_ref(), inner.max_waiting, left)
+                            .take_as(ask.again(), prompt.as_ref(), inner.max_waiting, left)
                             .await?;
                         continue;
                     }
@@ -411,6 +461,7 @@ async fn answer(
                     engine: slot.backend(),
                     charge: None,
                     receipt: begin_receipt(inner, model, slot.backend(), body, 503),
+                    fair: None,
                 };
                 drop(slot);
                 let (resp, sent) = if translate {
@@ -440,6 +491,7 @@ async fn answer(
         if let Some(charge) = charge.take() {
             charge.settle(Some(0));
         }
+        fare = None;
     }
     let watch = Watch {
         started,
@@ -447,6 +499,7 @@ async fn answer(
         engine: slot.backend(),
         charge: charge.take(),
         receipt: begin_receipt(inner, model, slot.backend(), body, answer.status()),
+        fair: fare.take().map(Fare::keep),
     };
     if translate {
         return translated(
