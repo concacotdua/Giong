@@ -1582,17 +1582,33 @@ impl Driver {
         send_now(|| unsafe { crate::sys::sendmsg_nowait(fd, msg) })
     }
 
-    /// A future that waited on multishot operation `key` with `waker` was
-    /// dropped (see `net::Waiting`).
-    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) {
+    /// Nothing waits any more with the waker that multishot operation
+    /// `key` (a listener's accept, a datagram socket's receive) was last
+    /// polled with: the future that did was dropped, or takes a seat in
+    /// the socket's wait list (see `net::Waiting`). Gives that waker back,
+    /// if the driver still has it; if not, it has woken it.
+    ///
+    /// The Unix drivers hold one waker for such an operation, the latest
+    /// poll's. Windows gives nothing back and forgets nothing: there the
+    /// socket's wait list is the only waker (`net::seats::Seats::of_a_socket`).
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
-            return;
+            return None;
         }
-        // A readiness edge wakes every waiting task.
-        split!(self, d => d.leave_multi(key, waker), {
-            let _ = (key, waker);
-        })
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(d) => d.leave_multi(key),
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.leave_multi(key),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.leave_multi(key),
+            #[cfg(windows)]
+            Driver::Iocp(_) => {
+                let _ = key;
+                None
+            }
+        }
     }
 
     /// The owner of a multishot operation (listener, stream) goes away.

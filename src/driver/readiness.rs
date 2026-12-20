@@ -137,7 +137,7 @@ const QUIET_AFTER: u32 = 64;
 /// and cost a TCP round trip 1% more instructions. The list nearly always
 /// has room (it keeps its capacity when drained).
 #[inline(always)]
-fn push_inline(list: &mut Vec<Waker>, w: Waker) {
+fn push_inline<T>(list: &mut Vec<T>, w: T) {
     if list.len() == list.capacity() {
         list.reserve(1);
     }
@@ -150,45 +150,41 @@ fn push_inline(list: &mut Vec<Waker>, w: Waker) {
     }
 }
 
+/// In a descriptor's lists, the place of the waker that belongs to no
+/// single operation: its multishot wait's (an accept, a datagram socket's
+/// receive), or a stream's one reader. One waker at a time, the latest
+/// poll's: several tasks that wait in `accept` or `recv_from` are behind
+/// one waker (see `net::Waiting`).
+const NO_OP: u32 = u32::MAX;
+
+/// A waker in a descriptor's list, and the single operation that waits
+/// with it ([`NO_OP`] for none).
+///
+/// The lists are emptied when the descriptor becomes ready. An operation
+/// whose future is dropped before that (a receive under a timeout) would
+/// leave its waker there until then: on a socket that stays silent, one for
+/// every wait that was given up, each keeping its task's memory. So each
+/// entry says whose it is, and the operation takes it out again when it is
+/// done or dropped ([`Readiness::waits_no_more`]): it need not keep a
+/// waker of its own to find it by.
+type Waiter = (u32, Waker);
+
 /// The tasks waiting to read a descriptor: nearly always one, kept in
 /// place, so that a waiting stream costs no allocation of its own (an idle
 /// connection's list would otherwise sit among task memory for as long as
 /// it waits, and keep that memory's pages from going back to the system).
+/// The operation of `first` is [`Registration::first_reader`].
 #[derive(Default)]
 struct Readers {
     first: Option<Waker>,
     /// The others; keeps its capacity when drained.
-    rest: Vec<Waker>,
+    rest: Vec<Waiter>,
 }
 
 impl Readers {
     #[inline(always)]
     fn is_empty(&self) -> bool {
         self.first.is_none()
-    }
-
-    #[inline(always)]
-    fn add(&mut self, waker: &Waker) {
-        match &self.first {
-            None => self.first = Some(waker.clone()),
-            Some(first) => {
-                if !first.will_wake(waker) && !self.rest.iter().any(|w| w.will_wake(waker)) {
-                    push_inline(&mut self.rest, waker.clone());
-                }
-            }
-        }
-    }
-
-    /// Makes `waker` the only one waiting.
-    #[inline(always)]
-    fn only(&mut self, waker: &Waker) {
-        match &mut self.first {
-            Some(first) if first.will_wake(waker) => {}
-            first => *first = Some(waker.clone()),
-        }
-        if !self.rest.is_empty() {
-            self.rest.clear();
-        }
     }
 
     /// Wakes every waiting task.
@@ -206,10 +202,12 @@ impl Readers {
 
 /// Wakes and removes every waker of `list` (which keeps its capacity).
 #[inline(never)]
-fn wake_all(list: &mut Vec<Waker>) {
-    for waker in list.drain(..) {
-        waker.wake();
+fn wake_all(list: &mut Vec<Waiter>) {
+    // Nearly always one entry: not worth what draining a vector sets up.
+    for (_, waker) in list.iter() {
+        waker.wake_by_ref();
     }
+    list.clear();
 }
 
 /// Adds `fd`, a datagram socket that left the poller's set while busy, back
@@ -245,7 +243,7 @@ fn leave_set<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd) -> bool {
 pub(crate) const MAX_EVENTS: usize = 1024;
 
 /// Which readiness an operation waits for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Dir {
     Read,
     Write,
@@ -276,7 +274,10 @@ struct Registration {
     /// descriptor number that has since been closed and reused are ignored.
     gen: u32,
     readers: Readers,
-    writers: Vec<Waker>,
+    /// The operation `readers.first` waits for ([`NO_OP`] for none). Here,
+    /// where the structure has room for it.
+    first_reader: u32,
+    writers: Vec<Waiter>,
     /// In the poller's set. A busy datagram socket leaves it (see
     /// [`QUIET_AFTER`]) and comes back when a task has to wait for it.
     armed: bool,
@@ -297,6 +298,95 @@ struct Registration {
     stops_short: bool,
 }
 
+impl Registration {
+    /// `waker` waits to read, for operation `op`, or for the descriptor's
+    /// multishot wait ([`NO_OP`]). Each is in the list once, with the waker
+    /// of its latest poll. `listed`: it may be in the list already (an
+    /// operation that waits for the first time is not, and is not looked
+    /// for among the others).
+    #[inline(always)]
+    fn add_reader(&mut self, op: u32, waker: &Waker, listed: bool) {
+        let Some(first) = &self.readers.first else {
+            self.readers.first = Some(waker.clone());
+            self.first_reader = op;
+            return;
+        };
+        if self.first_reader == op {
+            if !first.will_wake(waker) {
+                self.readers.first = Some(waker.clone());
+            }
+            return;
+        }
+        add_waiter(&mut self.readers.rest, op, waker, listed);
+    }
+
+    /// Makes `waker` the only one waiting to read.
+    #[inline(always)]
+    fn only_reader(&mut self, waker: &Waker) {
+        match &mut self.readers.first {
+            Some(first) if first.will_wake(waker) => {}
+            first => *first = Some(waker.clone()),
+        }
+        self.first_reader = NO_OP;
+        if !self.readers.rest.is_empty() {
+            self.readers.rest.clear();
+        }
+    }
+
+    /// Takes a reader off the list: operation `op`'s, or, for [`NO_OP`],
+    /// the multishot wait's. Its waker, if it was there.
+    fn remove_reader(&mut self, op: u32) -> Option<Waker> {
+        self.readers.first.as_ref()?;
+        if self.first_reader != op {
+            return remove_waiter(&mut self.readers.rest, op);
+        }
+        let next = self.readers.rest.pop().map(|(op, waker)| {
+            self.first_reader = op;
+            waker
+        });
+        std::mem::replace(&mut self.readers.first, next)
+    }
+
+    /// Whatever operation `op` has in the lists goes: it is done, or its
+    /// future was dropped.
+    #[inline(always)]
+    fn forget_op(&mut self, op: u32) {
+        // Nearly always the event the operation waited for has emptied them.
+        if !self.readers.is_empty() {
+            drop(self.remove_reader(op));
+        }
+        if !self.writers.is_empty() {
+            drop(remove_waiter(&mut self.writers, op));
+        }
+    }
+}
+
+/// Adds `waker` to `list` for operation `op` (or [`NO_OP`]), which is
+/// there once, with the waker of its latest poll. An operation that is
+/// not `listed` yet goes to the end without a look at the others: a
+/// thousand single receives that start to wait on one socket do not each
+/// walk past all the ones before.
+#[inline(always)]
+fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker, listed: bool) {
+    if listed {
+        if let Some((_, old)) = list.iter_mut().find(|(o, _)| *o == op) {
+            if !old.will_wake(waker) {
+                *old = waker.clone();
+            }
+            return;
+        }
+    }
+    debug_assert!(listed || list.iter().all(|(o, _)| *o != op));
+    push_inline(list, (op, waker.clone()));
+}
+
+/// Takes the entry of operation `op` (or [`NO_OP`]) out of `list`. Its
+/// waker, if it was there.
+fn remove_waiter(list: &mut Vec<Waiter>, op: u32) -> Option<Waker> {
+    let at = list.iter().position(|(o, _)| *o == op)?;
+    Some(list.swap_remove(at).1)
+}
+
 enum Lifecycle {
     Waiting(Waker),
     Done(i32),
@@ -311,7 +401,14 @@ enum Lifecycle {
 
 enum EOp {
     /// Waits for its descriptor; tried again when its future is polled.
-    Ready { io: Io, connecting: bool },
+    Ready {
+        io: Io,
+        connecting: bool,
+        /// The descriptor in whose lists the operation has an entry (see
+        /// [`Waiter`]), or -1: set once an attempt had to wait, unless it
+        /// waits as the descriptor's one reader ([`Dir::Alone`]).
+        waits: RawFd,
+    },
     /// Runs on a blocking thread, on descriptor `fd` (-1 for none).
     Blocking {
         state: Lifecycle,
@@ -628,6 +725,7 @@ impl<P: Poller> Readiness<P> {
             gen,
             readers: Readers::default(),
             writers: Vec::new(),
+            first_reader: NO_OP,
             armed: true,
             datagrams: 0,
             dry,
@@ -735,7 +833,7 @@ impl<P: Poller> Readiness<P> {
     /// Wakes `waker` when `fd` becomes ready in direction `dir`. Inlined:
     /// every stream receive that finds nothing comes here.
     #[inline(always)]
-    fn wait(&mut self, fd: RawFd, dir: Dir, waker: &Waker) {
+    fn wait(&mut self, fd: RawFd, dir: Dir, waker: &Waker, op: u32, listed: bool) {
         let poller = &self.poller;
         let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) else {
             // Not registered (cannot happen after a successful attempt):
@@ -747,13 +845,9 @@ impl<P: Poller> Readiness<P> {
             return;
         }
         match dir {
-            Dir::Read => reg.readers.add(waker),
-            Dir::Write => {
-                if !reg.writers.iter().any(|w| w.will_wake(waker)) {
-                    push_inline(&mut reg.writers, waker.clone());
-                }
-            }
-            Dir::Alone => reg.readers.only(waker),
+            Dir::Read => reg.add_reader(op, waker, listed),
+            Dir::Write => add_waiter(&mut reg.writers, op, waker, listed),
+            Dir::Alone => reg.only_reader(waker),
         }
     }
 
@@ -775,7 +869,20 @@ impl<P: Poller> Readiness<P> {
         if !reg.armed && !rearm(poller, reg, fd, waker) {
             return;
         }
-        reg.readers.only(waker);
+        reg.only_reader(waker);
+    }
+
+    /// Operation `op`, which had an entry in the lists of descriptor
+    /// `fd`, is done or was dropped: the entry goes, if the event it
+    /// waited for has not taken it.
+    #[inline(always)]
+    fn waits_no_more(&mut self, op: usize, fd: RawFd) {
+        if fd < 0 {
+            return;
+        }
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+            reg.forget_op(op as u32);
+        }
     }
 
     /// Closes a descriptor the caller gives up: now, or when the last
@@ -1017,6 +1124,7 @@ impl<P: Poller> Readiness<P> {
             let key = self.ops.insert(EOp::Ready {
                 io: *io,
                 connecting: false,
+                waits: -1,
             });
             waker.wake_by_ref();
             return Start::Submitted(key);
@@ -1028,6 +1136,7 @@ impl<P: Poller> Readiness<P> {
                 let key = self.ops.insert(EOp::Ready {
                     io: *io,
                     connecting,
+                    waits: -1,
                 });
                 // The first step is always taken.
                 self.retries.schedule(key, waker, nobufs::endless(res));
@@ -1038,8 +1147,10 @@ impl<P: Poller> Readiness<P> {
                 let key = self.ops.insert(EOp::Ready {
                     io: *io,
                     connecting,
+                    waits: if dir == Dir::Alone { -1 } else { fd },
                 });
-                self.wait(fd, dir, waker);
+                // A new operation: in no list yet.
+                self.wait(fd, dir, waker, key as u32, false);
                 Start::Submitted(key)
             }
         }
@@ -1112,7 +1223,7 @@ impl<P: Poller> Readiness<P> {
 
     pub(crate) fn poll_op(&mut self, key: usize, waker: &Waker) -> Poll<(i32, u32)> {
         let (io, mut connecting) = match self.ops.get_mut(key) {
-            Some(EOp::Ready { io, connecting }) => (*io, *connecting),
+            Some(EOp::Ready { io, connecting, .. }) => (*io, *connecting),
             Some(EOp::Blocking {
                 state: Lifecycle::Done(res),
                 ..
@@ -1147,16 +1258,29 @@ impl<P: Poller> Readiness<P> {
                 if self.retry_later(key, &io, connecting, res, waker) {
                     return Poll::Pending;
                 }
-                self.ops.remove(key);
+                if let Some(EOp::Ready { waits, .. }) = self.ops.remove(key) {
+                    self.waits_no_more(key, waits);
+                }
                 Poll::Ready((res, 0))
             }
             Attempt::Wait(fd, dir) => {
-                if let Some(EOp::Ready { connecting: c, .. }) = self.ops.get_mut(key) {
+                // In no list if it has not waited before.
+                let mut listed = true;
+                if let Some(EOp::Ready {
+                    connecting: c,
+                    waits,
+                    ..
+                }) = self.ops.get_mut(key)
+                {
                     *c = connecting;
+                    if dir != Dir::Alone {
+                        listed = *waits >= 0;
+                        *waits = fd;
+                    }
                 }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                 self.retries.forget(key);
-                self.wait(fd, dir, waker);
+                self.wait(fd, dir, waker, key as u32, listed);
                 Poll::Pending
             }
         }
@@ -1224,7 +1348,9 @@ impl<P: Poller> Readiness<P> {
             }
             Some(EOp::Ready { .. }) => {
                 // Nothing is using the resources any more.
-                self.ops.remove(key);
+                if let Some(EOp::Ready { waits, .. }) = self.ops.remove(key) {
+                    self.waits_no_more(key, waits);
+                }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                 self.retries.forget(key);
                 if let Some(data) = data {
@@ -1389,7 +1515,8 @@ impl<P: Poller> Readiness<P> {
             return MultiPoll::Item(e);
         }
         let outcome = self.recvmsg_into_pool(key, fd, hdr);
-        // Several tasks may wait on one datagram socket.
+        // Not as the descriptor's one reader: single receives may wait on
+        // a datagram socket beside this one.
         self.received(key, fd, outcome, waker, false)
     }
 
@@ -1417,7 +1544,7 @@ impl<P: Poller> Readiness<P> {
                 if alone {
                     self.wait_alone(fd, waker);
                 } else {
-                    self.wait(fd, Dir::Read, waker);
+                    self.wait(fd, Dir::Read, waker, NO_OP, true);
                 }
                 MultiPoll::Pending
             }
@@ -1756,6 +1883,21 @@ impl<P: Poller> Readiness<P> {
             _ => false,
         });
         self.quieting = quieting;
+    }
+
+    /// See [`Driver::leave_multi`](super::Driver::leave_multi).
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
+        let Some(EOp::Multi {
+            io: Some(MultiIo::Accept { fd } | MultiIo::RecvMsg { fd, .. }),
+            ..
+        }) = self.ops.get(key)
+        else {
+            return None;
+        };
+        let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(*fd as usize) else {
+            return None;
+        };
+        reg.remove_reader(NO_OP)
     }
 
     pub(crate) fn drop_multi(&mut self, key: usize) {
@@ -2215,14 +2357,98 @@ mod tests {
         driver.forget(fd);
     }
 
-    /// A wait to read as a descriptor's one reader (`Io::Readable::alone`)
-    /// keeps the waker of its latest poll only: an earlier one would keep
-    /// its task alive for as long as the wait lasts. The other kind keeps
-    /// every waker it was polled with.
+    /// What the lists' tags cost: nothing, for a descriptor or an operation
+    /// (an idle connection has one of each).
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn a_waiters_operation_is_kept_without_more_memory() {
+        assert_eq!(mem::size_of::<Registration>(), 80);
+        assert_eq!(mem::size_of::<EOp>(), 40);
+    }
+
+    /// A descriptor's lists hold an operation once, with its latest waker,
+    /// and a multishot wait's task once; an operation's entry is found by
+    /// the operation, wherever it is.
+    #[test]
+    fn an_operation_is_in_a_descriptors_lists_once_and_leaves_them_alone() {
+        use std::sync::Arc;
+
+        struct Quiet;
+        impl std::task::Wake for Quiet {
+            fn wake(self: Arc<Self>) {}
+        }
+        let tasks: Vec<Arc<Quiet>> = (0..4).map(|_| Arc::new(Quiet)).collect();
+        // Clones, as the ones a list keeps are: `will_wake` takes a waker
+        // made from an `Arc` and a clone of it for the same only where the
+        // compiler merged the two tables they point to, which Miri does not.
+        let wakers: Vec<Waker> = tasks
+            .iter()
+            .map(|t| Waker::from(t.clone()).clone())
+            .collect();
+        let held = || -> Vec<usize> { tasks.iter().map(|t| Arc::strong_count(t) - 2).collect() };
+        let mut reg = Registration {
+            gen: 0,
+            readers: Readers::default(),
+            first_reader: NO_OP,
+            writers: Vec::new(),
+            armed: true,
+            datagrams: 0,
+            dry: false,
+            stops_short: false,
+        };
+        // Two operations of one task, and a multishot wait polled twice
+        // by a second task.
+        reg.add_reader(7, &wakers[0], true);
+        reg.add_reader(8, &wakers[0], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
+        assert_eq!(held(), [2, 1, 0, 0]);
+        // Polled by another task: the entry follows, an operation's and
+        // the multishot wait's.
+        reg.add_reader(NO_OP, &wakers[2], true);
+        assert_eq!(held(), [2, 0, 1, 0]);
+        reg.add_reader(8, &wakers[3], true);
+        reg.add_reader(7, &wakers[3], true);
+        assert_eq!(held(), [0, 0, 1, 2]);
+        // The first entry goes; then the multishot wait's, which gives its
+        // waker back, once.
+        reg.forget_op(7);
+        assert_eq!(held(), [0, 0, 1, 1]);
+        assert!(reg.remove_reader(NO_OP).unwrap().will_wake(&wakers[2]));
+        assert!(reg.remove_reader(NO_OP).is_none());
+        assert_eq!(held(), [0, 0, 0, 1]);
+        reg.add_reader(NO_OP, &wakers[2], true);
+        // An operation that waits to write, and to read.
+        add_waiter(&mut reg.writers, 8, &wakers[0], true);
+        add_waiter(&mut reg.writers, 8, &wakers[0], true);
+        add_waiter(&mut reg.writers, 9, &wakers[0], true);
+        assert_eq!(held(), [2, 0, 1, 1]);
+        reg.forget_op(8);
+        assert_eq!(held(), [1, 0, 1, 0]);
+        reg.forget_op(9);
+        reg.forget_op(9);
+        drop(reg.remove_reader(NO_OP));
+        assert_eq!(held(), [0, 0, 0, 0]);
+        assert!(reg.readers.is_empty() && reg.writers.is_empty());
+        // A stream's one reader replaces whoever waits.
+        reg.add_reader(7, &wakers[0], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
+        reg.only_reader(&wakers[2]);
+        assert_eq!(held(), [0, 0, 1, 0]);
+        reg.forget_op(7);
+        assert_eq!(held(), [0, 0, 1, 0]);
+    }
+
+    /// A wait to read keeps the waker of its latest poll only: an earlier
+    /// one would keep its task alive for as long as the wait lasts, and be
+    /// woken for what is no longer its business. As a descriptor's one
+    /// reader (`Io::Readable::alone`) the descriptor has one waker at a
+    /// time; otherwise the operation has one entry in the descriptor's
+    /// list (see [`Waiter`]).
     #[test]
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
-    fn a_wait_as_the_one_reader_keeps_its_latest_waker_only() {
+    fn a_wait_to_read_keeps_its_latest_waker_only() {
         use std::io::Write as _;
         use std::os::fd::AsRawFd as _;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2245,31 +2471,25 @@ mod tests {
                 Arc::new(Count(AtomicUsize::new(0))),
                 Arc::new(Count(AtomicUsize::new(0))),
             );
+            // The test's own, and the driver's.
+            let held = 2;
             let Start::Submitted(key) =
                 driver.start(&Io::Readable { fd, alone }, &Waker::from(task.clone()))
             else {
                 panic!("readable with nothing sent");
             };
-            assert_eq!(Arc::strong_count(&task), 2, "alone: {alone}");
+            assert_eq!(Arc::strong_count(&task), held, "alone: {alone}");
             assert!(driver
                 .poll_op(key, &Waker::from(entry.clone()))
                 .is_pending());
-            assert_eq!(
-                Arc::strong_count(&task),
-                if alone { 1 } else { 2 },
-                "alone: {alone}"
-            );
-            assert_eq!(Arc::strong_count(&entry), 2, "alone: {alone}");
+            assert_eq!(Arc::strong_count(&task), 1, "alone: {alone}");
+            assert_eq!(Arc::strong_count(&entry), held, "alone: {alone}");
 
             peer.write_all(b"a").unwrap();
             while entry.0.load(Ordering::SeqCst) == 0 {
                 driver.park(long());
             }
-            assert_eq!(
-                task.0.load(Ordering::SeqCst),
-                if alone { 0 } else { 1 },
-                "alone: {alone}"
-            );
+            assert_eq!(task.0.load(Ordering::SeqCst), 0, "alone: {alone}");
             assert!(driver.poll_op(key, &Waker::from(entry.clone())).is_ready());
             driver.forget(fd);
         }

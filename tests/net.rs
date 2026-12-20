@@ -2346,3 +2346,222 @@ fn max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks() {
         arrived.saturating_duration_since(turn_end)
     );
 }
+
+#[test]
+fn an_accept_given_up_leaves_no_waker_with_the_listener() {
+    // As `a_receive_given_up_leaves_no_waker_with_the_socket` (tests/udp.rs):
+    // a listener nobody connects to, and tasks that give their accept up.
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    struct Quiet;
+    impl Wake for Quiet {
+        fn wake(self: Arc<Self>) {}
+    }
+    giong::block_on(async {
+        let (listener, _) = listener();
+        let wakers: Vec<Arc<Quiet>> = (0..100).map(|_| Arc::new(Quiet)).collect();
+        for w in &wakers {
+            let waker = Waker::from(w.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut accept = std::pin::pin!(listener.accept());
+            assert!(accept.as_mut().poll(&mut cx).is_pending());
+        }
+        let held = || -> usize { wakers.iter().map(|w| Arc::strong_count(w) - 1).sum() };
+        let start = std::time::Instant::now();
+        while held() != 0 && start.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(held(), 0, "wakers of accepts that were given up");
+    });
+}
+
+#[test]
+fn two_tasks_that_accept_on_one_listener_each_get_a_connection() {
+    // Under io_uring the listener kept one waker, the latest: the task
+    // that waited first was never woken, with a connection waiting.
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let listener = listener.clone();
+                giong::spawn(async move { listener.accept().await.map(drop) })
+            })
+            .collect();
+        // Both wait.
+        sleep(Duration::from_millis(50)).await;
+        let _first = std::net::TcpStream::connect(addr).unwrap();
+        let _second = std::net::TcpStream::connect(addr).unwrap();
+        for (i, task) in tasks.into_iter().enumerate() {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("task {i} was not woken for its connection"))
+                .unwrap()
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn connections_go_to_the_accepts_in_the_order_they_came_to_wait() {
+    // Ten tasks accept on one listener. Each connection wakes the one that
+    // has waited longest, and not the others.
+    use std::cell::{Cell, RefCell};
+    use std::future::{poll_fn, Future};
+    const TASKS: usize = 10;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let polls = Rc::new(Cell::new(0usize));
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|task| {
+                let (listener, polls, served) = (listener.clone(), polls.clone(), served.clone());
+                giong::spawn(async move {
+                    let mut accept = std::pin::pin!(listener.accept());
+                    let stream = poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        accept.as_mut().poll(cx)
+                    })
+                    .await
+                    .unwrap();
+                    served
+                        .borrow_mut()
+                        .push((task, stream.peer_addr().unwrap()));
+                })
+            })
+            .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(polls.get(), TASKS);
+        let mut clients = Vec::new();
+        let mut expected = Vec::new();
+        for task in 0..TASKS {
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            expected.push((task, client.local_addr().unwrap()));
+            clients.push(client);
+            if task == 0 {
+                // One connection: one accept is woken, and the next looks
+                // once for what else may have come.
+                sleep(Duration::from_millis(100)).await;
+                assert_eq!(*served.borrow(), expected);
+                assert!(
+                    polls.get() <= TASKS + 2,
+                    "one connection: {} polls by {TASKS} waiting accepts",
+                    polls.get() - TASKS
+                );
+            }
+        }
+        for task in tasks {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .expect("an accept was not woken for its connection")
+                .unwrap();
+        }
+        assert_eq!(*served.borrow(), expected);
+    });
+}
+
+#[test]
+fn an_accept_dropped_after_its_wake_up_leaves_the_connection_to_the_next() {
+    // As `a_receive_dropped_after_its_wake_up_leaves_the_datagram_to_the_next`
+    // (tests/udp.rs), for a listener.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let first = {
+            let listener = listener.clone();
+            giong::spawn(async move {
+                let mut accept = Some(Box::pin(listener.accept()));
+                let mut polls = 0;
+                poll_fn(|cx| {
+                    polls += 1;
+                    if polls == 1 {
+                        let waits = accept.as_mut().unwrap().as_mut().poll(cx).is_pending();
+                        assert!(waits);
+                        return Poll::Pending;
+                    }
+                    accept = None;
+                    Poll::Ready(())
+                })
+                .await;
+            })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let second = {
+            let listener = listener.clone();
+            giong::spawn(async move { listener.accept().await.map(drop) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the first accept was not woken")
+            .unwrap();
+        timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the connection the first one left woke nobody")
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn an_accept_kept_and_not_polled_holds_up_nobody_behind_it() {
+    // As `a_receive_kept_and_not_polled_holds_up_nobody_behind_it`
+    // (tests/udp.rs), for a listener.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let mut kept = Vec::new();
+        let mut go_on = Vec::new();
+        for _ in 0..2 {
+            let listener = listener.clone();
+            let (tx, rx) = giong::sync::oneshot::channel::<()>();
+            go_on.push(tx);
+            kept.push(giong::spawn(async move {
+                let mut accept = std::pin::pin!(listener.accept());
+                let waits = poll_fn(|cx| Poll::Ready(accept.as_mut().poll(cx).is_pending())).await;
+                assert!(waits);
+                // Busy with something else: the accept is alive, not polled.
+                rx.await.unwrap();
+                accept.await.map(drop)
+            }));
+            sleep(Duration::from_millis(20)).await;
+        }
+        let third = {
+            let listener = listener.clone();
+            giong::spawn(async move { listener.accept().await.map(drop) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let _first = std::net::TcpStream::connect(addr).unwrap();
+        timeout(Duration::from_secs(5), third)
+            .await
+            .expect(
+                "the connection waited: the third task's accept was not woken while two tasks \
+                 kept theirs without polling them",
+            )
+            .unwrap()
+            .unwrap();
+        // They poll again, find nothing and wait; then a connection each.
+        for tx in go_on {
+            tx.send(()).unwrap();
+        }
+        sleep(Duration::from_millis(20)).await;
+        let _others = [
+            std::net::TcpStream::connect(addr).unwrap(),
+            std::net::TcpStream::connect(addr).unwrap(),
+        ];
+        for accept in kept {
+            timeout(Duration::from_secs(5), accept)
+                .await
+                .expect("an accept that was kept was not woken once it waited again")
+                .unwrap()
+                .unwrap();
+        }
+    });
+}

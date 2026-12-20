@@ -20,7 +20,7 @@
 //! sockets, provided buffers) is released by the driver itself.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
@@ -290,13 +290,14 @@ struct Multi {
     ring: RingId,
     /// Completions not yet consumed.
     queue: VecDeque<Queued>,
-    /// The task waiting for a completion; with `shared`, the one that has
-    /// waited longest (the others wait in [`Uring::more_waiters`]).
+    /// Who waits for a completion: the latest poll's waker replaces the
+    /// one before. A stream has one reader, and a stale waker must not
+    /// take its wake-up; a listener or a datagram socket that several
+    /// tasks wait on is polled with the one waker of its wait list (see
+    /// `net::Waiting`), which knows who waits and in what order.
     waker: Option<Waker>,
-    /// Several tasks may wait at once (a datagram socket). Otherwise the
-    /// latest poll's waker replaces the one before, as one reader is
-    /// expected and a stale waker must not take the reader's wake-up.
-    shared: bool,
+    /// A datagram socket's receive, not a stream's.
+    datagrams: bool,
     /// An SQE is in flight and may still produce completions.
     armed: bool,
     /// We asked the kernel to stop (backpressure); the terminal CQE is pending.
@@ -390,63 +391,6 @@ impl Starved {
     }
 }
 
-/// The tasks waiting on a shared multishot operation `key` after `m.waker`,
-/// oldest first; each is woken for a completion of its own. Kept apart from
-/// [`Multi`], which every stream has, so that operations stay small.
-type MoreWaiters = HashMap<usize, VecDeque<Waker>>;
-
-/// Takes the task that has waited longest on `m` (operation `key`).
-fn next_waiter(m: &mut Multi, more: &mut MoreWaiters, key: usize) -> Option<Waker> {
-    let next = m.waker.take();
-    if next.is_some() && m.shared {
-        m.waker = pop_more(more, key);
-    }
-    next
-}
-
-fn pop_more(more: &mut MoreWaiters, key: usize) -> Option<Waker> {
-    let queue = more.get_mut(&key)?;
-    let w = queue.pop_front();
-    if queue.is_empty() {
-        more.remove(&key);
-    }
-    w
-}
-
-/// Adds `waker`'s task to those waiting on shared `m`, unless it waits.
-fn wait_shared(m: &mut Multi, more: &mut MoreWaiters, key: usize, waker: &Waker) {
-    match &m.waker {
-        None => m.waker = Some(waker.clone()),
-        Some(w) if w.will_wake(waker) => {}
-        Some(_) => {
-            let queue = more.entry(key).or_default();
-            if !queue.iter().any(|w| w.will_wake(waker)) {
-                queue.push_back(waker.clone());
-            }
-        }
-    }
-}
-
-/// Stops waiting on shared `m` for `waker`'s task; `false` if it was not
-/// waiting.
-fn forget(m: &mut Multi, more: &mut MoreWaiters, key: usize, waker: &Waker) -> bool {
-    if m.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-        m.waker = pop_more(more, key);
-        return true;
-    }
-    let Some(queue) = more.get_mut(&key) else {
-        return false;
-    };
-    let Some(i) = queue.iter().position(|w| w.will_wake(waker)) else {
-        return false;
-    };
-    queue.remove(i);
-    if queue.is_empty() {
-        more.remove(&key);
-    }
-    true
-}
-
 enum OpState {
     /// A single-shot operation, and the generation in its `user_data` when
     /// it was submitted with a linked timeout (zero otherwise; see
@@ -460,7 +404,6 @@ pub(crate) struct Uring {
     /// Kernel bugs worked around while setting the ring up.
     workarounds: Vec<KernelWorkaround>,
     ops: Slab<OpState>,
-    more_waiters: MoreWaiters,
     /// SQEs pushed whose final CQE has not been seen yet.
     inflight: usize,
     /// Batched closes whose CQE has not been seen yet.
@@ -1609,7 +1552,6 @@ impl Uring {
             send_to,
             ring,
             ops: Slab::new(),
-            more_waiters: HashMap::new(),
             inflight: 0,
             pending_closes: 0,
             pool,
@@ -1841,7 +1783,7 @@ impl Uring {
             ring: RingId::Whole,
             queue: VecDeque::new(),
             waker: None,
-            shared: false,
+            datagrams: false,
             armed: false,
             pausing: false,
             multishot: false,
@@ -1897,7 +1839,7 @@ impl Uring {
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
         let stream_ring = self.stream_ring();
-        let shared = matches!(io, MultiIo::RecvMsg { .. });
+        let datagrams = matches!(io, MultiIo::RecvMsg { .. });
         let io = match io {
             // Readers are not keeping up and their data is piling up on the
             // heap: take no more than the reader asks for.
@@ -1954,7 +1896,7 @@ impl Uring {
             Some(OpState::Multi(m)) if !m.armed => {
                 m.armed = true;
                 m.ring = ring;
-                m.shared = shared;
+                m.datagrams = datagrams;
                 m.multishot = multishot;
                 // Submitted by the next park, which counts one turn more.
                 m.armed_turn = self.turn.wrapping_add(1) as u32;
@@ -2005,7 +1947,7 @@ impl Uring {
                 m.armed = true;
                 m.deferred = true;
                 m.ring = RingId::Whole;
-                m.shared = false;
+                m.datagrams = false;
                 m.multishot = false;
                 m.bundle = false;
                 m.armed_turn = self.starved_recvs.push(key, fd);
@@ -2119,15 +2061,13 @@ impl Uring {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             panic!("giong: polling an invalid multishot operation");
         };
-        if m.shared {
-            return self.poll_shared(key, waker);
-        }
         match m.queue.pop_front() {
             Some(Queued::Raw(res)) => return MultiPoll::Item(res),
             Some(Queued::Piece { bid, off, len, .. }) => {
+                let stream = !m.datagrams;
                 self.pooled_queued -= 1;
                 let pool = self.pool.clone();
-                if self.once_now {
+                if self.once_now && stream {
                     self.settle_recv(key);
                 }
                 return MultiPoll::Data(RecvBuf::pooled(pool, bid, off, len));
@@ -2161,7 +2101,7 @@ impl Uring {
         if m.deferred {
             // Not in the kernel: stopped at once. The reader is woken as
             // the completion of a cancellation would wake it.
-            let waker = next_waiter(m, &mut self.more_waiters, key);
+            let waker = m.waker.take();
             self.leave_starved(key);
             if let Some(waker) = waker {
                 waker.wake();
@@ -2197,56 +2137,11 @@ impl Uring {
         m.queue.push_front(Queued::Heap(data));
     }
 
-    /// [`poll_multi`](Self::poll_multi) for an operation several tasks wait
-    /// on (a datagram socket). Out of line, so that the path every stream
-    /// takes stays as small as it was.
-    #[inline(never)]
-    fn poll_shared(&mut self, key: usize, waker: &Waker) -> MultiPoll {
-        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
-            panic!("giong: polling an invalid multishot operation");
-        };
-        let got = match m.queue.pop_front() {
-            Some(Queued::Raw(res)) => Some(MultiPoll::Item(res)),
-            Some(Queued::Piece { bid, off, len, .. }) => {
-                self.pooled_queued -= 1;
-                let pool = self.pool.clone();
-                Some(MultiPoll::Data(RecvBuf::pooled(pool, bid, off, len)))
-            }
-            Some(Queued::Heap(data)) => {
-                self.heap_queued -= data.len();
-                Some(MultiPoll::Data(RecvBuf::heap(data)))
-            }
-            None => None,
-        };
-        if let Some(got) = got {
-            // This task is served; it is no longer waiting. If more is
-            // queued, the next waiting task takes it.
-            forget(m, &mut self.more_waiters, key, waker);
-            if !m.queue.is_empty() {
-                if let Some(next) = next_waiter(m, &mut self.more_waiters, key) {
-                    next.wake();
-                }
-            }
-            return got;
-        }
-        if !m.armed {
-            return MultiPoll::NeedArm;
-        }
-        wait_shared(m, &mut self.more_waiters, key, waker);
-        MultiPoll::Pending
-    }
-
     /// See [`Driver::leave_multi`](super::Driver::leave_multi).
-    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) {
-        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
-            return;
-        };
-        // Still waiting: it was not woken, so it owes nothing. Woken, for a
-        // completion it will not take now: pass it on.
-        if !forget(m, &mut self.more_waiters, key, waker) && !m.queue.is_empty() {
-            if let Some(next) = next_waiter(m, &mut self.more_waiters, key) {
-                next.wake();
-            }
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
+        match self.ops.get_mut(key) {
+            Some(OpState::Multi(m)) => m.waker.take(),
+            _ => None,
         }
     }
 
@@ -2261,7 +2156,6 @@ impl Uring {
         let deferred = m.deferred;
         let queued = mem::take(&mut m.queue);
         m.waker = None;
-        self.more_waiters.remove(&key);
         m.orphan = true;
         for item in queued {
             match &item {
@@ -3000,7 +2894,7 @@ impl Uring {
             Some(OpState::Multi(m)) => {
                 if !more {
                     m.armed = false;
-                    if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
+                    if !m.multishot && m.kind == MultiKind::Recv && !m.datagrams {
                         // A single-shot stream receive: did it find
                         // its data in the socket when submitted?
                         self.once_done = self.once_done.saturating_add(1);
@@ -3045,7 +2939,7 @@ impl Uring {
                             self.whole_dry = self.turn;
                         }
                         #[cfg(test)]
-                        if !m.multishot && !m.shared {
+                        if !m.multishot && !m.datagrams {
                             self.starved_counts[0] += 1;
                         }
                         Self::release(&self.pool, m.kind, item);
@@ -3096,8 +2990,7 @@ impl Uring {
                             self.to_pause.push(key);
                         }
                     }
-                    // One waiting task per completion.
-                    if let Some(waker) = next_waiter(m, &mut self.more_waiters, key) {
+                    if let Some(waker) = m.waker.take() {
                         waker.wake();
                     }
                     false
@@ -3249,14 +3142,23 @@ impl Uring {
     /// caller must leak the driver and the buffer pool instead of freeing them.
     pub(crate) fn shutdown(&mut self) -> bool {
         self.closing = true;
-        for _ in 0..100 {
-            // Push out queued SQEs (cancels, closes) and collect completions.
-            match self.enter(0, None) {
+        // Rounds in a row that brought no completion.
+        let mut quiet = 0;
+        while quiet < 100 {
+            let before = self.inflight;
+            // Push out queued SQEs (cancels, closes) and collect completions:
+            // in one call as many as are in flight. Asked for none, the
+            // kernel runs twenty deferred completions a call and looks
+            // through all that wait each time: the operations of a few
+            // thousand tasks that were dropped just now took more calls
+            // than this loop makes.
+            let all = u32::try_from(self.inflight).unwrap_or(u32::MAX);
+            match self.enter(all, Some(Duration::ZERO)) {
                 Ok(()) => {}
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
-                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::ETIME)
                     ) => {}
                 Err(_) => {
                     self.drain_multis();
@@ -3268,13 +3170,25 @@ impl Uring {
                 self.drain_multis();
                 return true;
             }
+            if self.inflight < before {
+                // More may be ready: none of what follows before they are in.
+                quiet = 0;
+                continue;
+            }
             // A cancelled close can leave its descriptor open. Retrying a
             // failed close could also close a reused descriptor, so let the
             // batched closes finish before cancelling the remaining requests.
+            //
+            // Only now that nothing more comes in by itself: the kernel
+            // looks for each request to cancel from the start of its table,
+            // past every one cancelled already whose completion has not
+            // been collected, so the call takes the square of their number
+            // (8,000 of them: 40 s, in which no signal ends the process).
             if self.pending_closes == 0 {
                 let _ = self.ring.cancel_all_sync(Duration::from_millis(10));
             }
             let _ = self.enter(1, Some(Duration::from_millis(10)));
+            quiet += 1;
         }
         self.reap();
         self.drain_multis();
