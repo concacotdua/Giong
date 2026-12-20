@@ -392,10 +392,12 @@ impl Starved {
 }
 
 enum OpState {
-    /// A single-shot operation, and the generation in its `user_data` when
+    /// A single-shot operation, the generation in its `user_data` when
     /// it was submitted with a linked timeout (zero otherwise; see
-    /// [`LINKED`]).
-    Single(Lifecycle, u32),
+    /// [`LINKED`]), and the submission queue's tail right after its SQE was
+    /// pushed, by which [`Uring::cancel_op`] finds an SQE the kernel has
+    /// not taken yet.
+    Single(Lifecycle, u32, u32),
     Multi(Multi),
 }
 
@@ -480,6 +482,12 @@ pub(crate) struct Uring {
     /// The flags of an enter that asks for completions (see
     /// [`getevents_flags`]).
     getevents: u32,
+    /// The ring runs an operation's task work whenever the kernel likes
+    /// (no `IORING_SETUP_DEFER_TASKRUN`: Linux 6.0), not only inside an
+    /// `io_uring_enter` that has first taken the queued SQEs. A cancel that
+    /// waits in the queue then comes too late for what arrives meanwhile,
+    /// so [`cancel_op`](Self::cancel_op) hands it to the kernel at once.
+    cancels_at_once: bool,
     /// The smallest send that goes out without a copy, with
     /// [`IoUringFeature::ZeroCopySend`].
     zero_copy_min: Option<usize>,
@@ -830,7 +838,7 @@ impl SingleSlot for OpState {
     type Left = Box<dyn Any>;
     fn lifecycle(&mut self) -> Option<&mut Lifecycle> {
         match self {
-            OpState::Single(lc, _) => Some(lc),
+            OpState::Single(lc, ..) => Some(lc),
             OpState::Multi(_) => None,
         }
     }
@@ -1548,6 +1556,7 @@ impl Uring {
             features,
             registered_ring,
             getevents: getevents_flags(ring.params().features()),
+            cancels_at_once: ring.params().flags() & uring::setup::DEFER_TASKRUN == 0,
             zero_copy_min,
             send_to,
             ring,
@@ -1634,9 +1643,12 @@ impl Uring {
 
     /// Submits a single-shot operation; `waker` is woken on completion.
     pub(crate) fn submit_op(&mut self, io: &Io, waker: &Waker) -> usize {
+        // Room first, so that the push below is the next entry.
+        self.make_room(1);
+        let mark = self.ring.sq_pushed().wrapping_add(1);
         let key = self
             .ops
-            .insert(OpState::Single(Lifecycle::Waiting(waker.clone()), 0));
+            .insert(OpState::Single(Lifecycle::Waiting(waker.clone()), 0, mark));
         let sqe = sqe_for(io, self.zero_copy_min.is_some());
         self.push(sqe.user_data(key as u64));
         key
@@ -1663,9 +1675,11 @@ impl Uring {
         // Never zero, which marks an operation without a linked timeout.
         self.link_gen = (self.link_gen & LINK_GEN_MASK) % LINK_GEN_MASK + 1;
         let generation = self.link_gen;
+        let mark = self.ring.sq_pushed().wrapping_add(1);
         let key = self.ops.insert(OpState::Single(
             Lifecycle::Waiting(waker.clone()),
             generation,
+            mark,
         ));
         let slot = self.link_next;
         self.link_next = (slot + 1) % self.link_ts.len();
@@ -1702,9 +1716,20 @@ impl Uring {
         self.link_deadlines
     }
 
-    /// Hands queued SQEs to the kernel until the submission queue has room
-    /// for `n` more.
+    /// Makes sure the submission queue has room for `n` more entries.
+    #[inline]
     fn make_room(&mut self, n: usize) {
+        if self.ring.sq_capacity() - self.ring.sq_len() < n {
+            self.hand_over_for_room(n);
+        }
+    }
+
+    /// Hands queued SQEs to the kernel until the submission queue has room
+    /// for `n` more. Rare, and kept out of the callers: they are inlined
+    /// into code every driver runs.
+    #[cold]
+    #[inline(never)]
+    fn hand_over_for_room(&mut self, n: usize) {
         let mut attempts = 0u32;
         loop {
             if self.ring.sq_capacity() - self.ring.sq_len() >= n {
@@ -1748,14 +1773,45 @@ impl Uring {
         finish: bool,
     ) {
         let user_data = match self.ops.get(key) {
-            Some(OpState::Single(_, generation)) => op_user_data(key, *generation),
+            Some(&OpState::Single(Lifecycle::Waiting(_), generation, mark)) if !finish => {
+                let user_data = op_user_data(key, generation);
+                // Dropped before the kernel has seen it: it never will. Were
+                // the SQE left in the queue with a cancel behind it, a
+                // receive would take what is in the socket by then, into a
+                // buffer nobody reads. A no-op takes its place (and keeps
+                // its link, for the timeout queued behind it).
+                if let Some(sqe) = self.ring.queued_sqe(mark) {
+                    if sqe.user_data == user_data {
+                        *sqe = Sqe::nop()
+                            .flags(sqe.flags & sqe_flags::IO_LINK)
+                            .user_data(UD_IGNORE);
+                        self.ops.remove(key);
+                        if let Some(data) = data {
+                            self.graveyard.push(data);
+                        }
+                        return;
+                    }
+                }
+                user_data
+            }
+            Some(OpState::Single(_, generation, _)) => op_user_data(key, *generation),
             _ => key as u64,
         };
         match cancel_single(&mut self.ops, key, data, closes_result, &mut self.graveyard) {
             // Left to run to the end (a close): its completion finds the
             // operation ignored and frees it.
             AfterCancel::Cancel if finish => {}
-            AfterCancel::Cancel => self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE)),
+            AfterCancel::Cancel => {
+                self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE));
+                // The future is gone: a receive must take nothing that
+                // arrives from now on. With deferred task work the next
+                // enter takes the cancel before it lets the receive run.
+                // Without, the receive runs as soon as its data is there,
+                // into a buffer nobody reads, so the cancel cannot wait.
+                if self.cancels_at_once {
+                    self.submit_queued();
+                }
+            }
             AfterCancel::Close(fd) => self.close_fd(fd),
             AfterCancel::Nothing => {}
         }
@@ -2886,7 +2942,7 @@ impl Uring {
         let mut orphan_fd = None;
         let remove = match self.ops.get_mut(key) {
             None => false,
-            Some(OpState::Single(lc, _)) => {
+            Some(OpState::Single(lc, ..)) => {
                 let remove;
                 (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
                 remove
@@ -3034,7 +3090,7 @@ impl Uring {
         let remove;
         let orphan_fd;
         match self.ops.get_mut(key) {
-            Some(OpState::Single(lc, generation))
+            Some(OpState::Single(lc, generation, _))
                 if op_user_data(key, *generation) == user_data =>
             {
                 (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
