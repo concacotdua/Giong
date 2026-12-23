@@ -133,10 +133,41 @@ So at very large numbers per worker most connections cost what they did before t
 memory too: of 152,000 about 16,000 rest at first. Each that parks again brings its 128 steps
 again, so more come to rest over time.
 
+## WebSocket
+
+A silent WebSocket gets a ping after half its idle timeout (60 s by default). From that ping on
+the server waits for it with a poll request as well: no timer is added for it, and a connection
+that is never silent that long is not touched. `websocket.py memory`, one worker, 8,000
+connections that each echo one message and then only answer pings, the idle timeout set to 8 s
+for the measurement, median of 3 rounds (`websocket-8000.csv`):
+
+| | Process | Kernel | Together |
+|---|---:|---:|---:|
+| before | 1,215 B | 865 B | **2,080 B** |
+| after | 1,219 B | 258 B | **1,477 B** |
+| epoll | 1,150 B | 192 B | 1,342 B |
+
+`eventpoll_epi` in the io_uring rows, and 256 of its 384 bytes in epoll's, are the client's.
+
+What it costs, in the server's CPU time per connection: the same 8,000 connections, median of
+9 rounds (`websocket.py cpu`, `websocket-cpu-8000.csv`):
+
+| | Open, one echo | First silence, with its ping | Second silence | A message after it | The next message |
+|---|---:|---:|---:|---:|---:|
+| before | 53.9 µs | **21.1 µs** | 19.2 µs | 10.0 µs | 10.7 µs |
+| after | 56.6 µs | **34.0 µs** | 19.8 µs | 11.3 µs | 10.4 µs |
+| epoll | 57.5 µs | 20.2 µs | 18.2 µs | 9.9 µs | 10.0 µs |
+
+The first silence costs 13 µs more, in every round: the receive is cancelled there. A connection
+pays that again only when it was busy in between, so at most once in half an idle timeout. The
+message after a silence is read with one more `recv(2)`: 1.3 µs more, about as much as the rounds
+differ among themselves (8.6 to 11.3 before and 9.3 to 13.2 after, but for one round of 7.4).
+The other columns do not tell the versions apart.
+
 ## Not covered
 
-HTTP/2, WebSocket and Unix sockets do not park, so their connections wait with a receive as
-before. TLS connections park through the same call and were not measured apart.
+HTTP/2 connections and Unix sockets do not park, so they wait with a receive as before. TLS
+connections park through the same call and were not measured apart.
 
 ## Reproduce
 
