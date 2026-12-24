@@ -78,6 +78,9 @@ struct Conn {
     lost: Option<ConnectionError>,
     /// Waiting for the handshake, a stream to accept or one to open.
     waiters: Vec<Waker>,
+    /// Waiting for a unidirectional stream of the peer. Apart from the
+    /// others, so that a request does not wake who reads control streams.
+    uni_waiters: Vec<Waker>,
     streams: HashMap<StreamId, Wakers>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -224,6 +227,7 @@ impl Conn {
         }
         self.closing.store(true, Ordering::Relaxed);
         wake_all(&mut self.waiters);
+        wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
         wake_all(&mut self.resets);
         for w in self.streams.values_mut() {
@@ -326,6 +330,7 @@ impl State {
             connected: false,
             lost: None,
             waiters: Vec::new(),
+            uni_waiters: Vec::new(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -575,6 +580,14 @@ impl State {
                 // Done, by a datagram that just came.
                 c.handshake_until = None;
             }
+            if c.dirty && c.closing.load(Ordering::Relaxed) {
+                // Closed since the last turn: the peer is told first. The
+                // timers may be over already, after a turn that was long in
+                // coming, and with them the connection. They come up again
+                // at once.
+                self.process_one(i, now);
+                continue;
+            }
             #[cfg(test)]
             tests::LOOKS.with(|n| n.set(n.get() + 1));
             if c.c.poll_timeout().is_some_and(|t| t <= now) {
@@ -703,6 +716,9 @@ impl State {
                         wake_all(&mut conn.waiters);
                     }
                     Event::ConnectionLost { reason } => conn.lose(reason),
+                    Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
+                        wake_all(&mut conn.uni_waiters)
+                    }
                     Event::Stream(StreamEvent::Opened { .. } | StreamEvent::Available { .. }) => {
                         wake_all(&mut conn.waiters)
                     }
@@ -1282,7 +1298,12 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
-                    add_waker(&mut c.waiters, cx.waker());
+                    let list = if !open && dir == Dir::Uni {
+                        &mut c.uni_waiters
+                    } else {
+                        &mut c.waiters
+                    };
+                    add_waker(list, cx.waker());
                     Poll::Pending
                 }
             }
