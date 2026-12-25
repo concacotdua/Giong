@@ -1650,7 +1650,9 @@ async fn respond(
                         held.add(piece.len());
                         out.clear();
                         Header::write(&mut out, kind::DATA, piece.len() as u64);
-                        if piece.len() <= SMALL_BODY {
+                        if piece.len() <= SMALL_BODY
+                            && matches!(piece, crate::body::StreamPiece::Owned(_))
+                        {
                             out.extend_from_slice(&piece);
                             write(conn, send, &out).await?;
                             held.release(piece.len());

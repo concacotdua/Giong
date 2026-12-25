@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -326,13 +326,20 @@ impl Handler for App {
                 }));
                 Response::text(format!("got {}", first.len()))
             }
-            "/download" => {
+            "/download" | "/shared-download" => {
+                let shared = req.path() == "/shared-download";
                 let (tx, body) = Body::channel();
                 drop(giong::spawn(async move {
                     let all = pattern(PIECES.iter().sum());
                     let mut at = 0;
-                    for &n in PIECES {
-                        if let Err(e) = tx.send(all[at..at + n].to_vec()).await {
+                    for (index, &n) in PIECES.iter().enumerate() {
+                        let bytes = &all[at..at + n];
+                        let sent = if shared && index % 2 == 0 {
+                            tx.send_shared(Arc::from(bytes)).await
+                        } else {
+                            tx.send(bytes.to_vec()).await
+                        };
+                        if let Err(e) = sent {
                             return record(&tag, e.to_string());
                         }
                         at += n;
@@ -346,7 +353,9 @@ impl Handler for App {
             "/events" => {
                 let (tx, body) = Body::channel();
                 drop(giong::spawn(async move {
-                    tx.send("data: one\n\n").await.unwrap();
+                    tx.send_shared(Arc::from(&b"data: one\n\n"[..]))
+                        .await
+                        .unwrap();
                     // The second event only exists once the client has the
                     // first one.
                     while !is_released(&tag) {
@@ -746,6 +755,20 @@ fn a_streamed_response_is_chunked_and_the_connection_stays_usable() {
     assert_eq!(r.body, pattern(PIECES.iter().sum()));
     assert_eq!(seen("download"), ["sent"]);
 
+    c.send("GET /whole HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(c.reply().text(), "whole ");
+}
+
+#[test]
+fn shared_and_owned_pieces_keep_their_wire_order() {
+    let server = server();
+    let mut c = server.client();
+    c.send("GET /shared-download HTTP/1.1\r\nHost: t\r\nX-Tag: shared\r\n\r\n");
+    let r = c.reply();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("transfer-encoding"), Some("chunked"));
+    assert_eq!(r.body, pattern(PIECES.iter().sum()));
+    assert_eq!(seen("shared"), ["sent"]);
     c.send("GET /whole HTTP/1.1\r\nHost: t\r\n\r\n");
     assert_eq!(c.reply().text(), "whole ");
 }

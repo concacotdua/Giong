@@ -891,7 +891,10 @@ impl State {
             progress = true;
             match next {
                 Next::Piece(piece) => {
-                    s.body = piece;
+                    s.body = match piece {
+                        crate::body::StreamPiece::Owned(bytes) => bytes,
+                        crate::body::StreamPiece::Shared(bytes) => bytes.to_vec(),
+                    };
                     s.sent = 0;
                     self.enqueue(id);
                 }

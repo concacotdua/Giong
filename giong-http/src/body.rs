@@ -458,7 +458,7 @@ impl fmt::Debug for BodyStream {
 
 #[derive(Default)]
 struct Outlet {
-    piece: Option<Vec<u8>>,
+    piece: Option<StreamPiece>,
     /// The sender is done: `Ok` for a complete body (with the trailer
     /// fields to send after it, until the connection takes them), `Err`
     /// for an aborted one.
@@ -472,9 +472,25 @@ struct Outlet {
     watcher: Option<Waker>,
 }
 
+pub(crate) enum StreamPiece {
+    Owned(Vec<u8>),
+    Shared(std::sync::Arc<[u8]>),
+}
+
+impl std::ops::Deref for StreamPiece {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 /// What the connection gets from a streamed response body.
 pub(crate) enum Next {
-    Piece(Vec<u8>),
+    Piece(StreamPiece),
     /// The end of the body, and the trailer fields to send after it.
     End(Option<Trailers>),
     Aborted,
@@ -520,7 +536,7 @@ impl StreamBody {
     /// `room` bytes: small pieces sent one after the other leave together.
     pub(crate) fn take_small(&self, into: &mut Vec<u8>, room: usize) -> bool {
         let mut outlet = self.outlet.borrow_mut();
-        if !outlet.piece.as_ref().is_some_and(|p| p.len() <= room) {
+        if !matches!(&outlet.piece, Some(StreamPiece::Owned(piece)) if piece.len() <= room) {
             return false;
         }
         if let Some(piece) = outlet.piece.take() {
@@ -579,7 +595,26 @@ impl BodySender {
     /// away, the connection timed out writing, or the response has no body
     /// (`HEAD`, 204, 304). Stop producing then.
     pub async fn send(&self, piece: impl Into<Vec<u8>>) -> io::Result<()> {
-        let piece = piece.into();
+        self.send_piece(StreamPiece::Owned(piece.into())).await
+    }
+
+    /// Sends a piece backed by a shared immutable allocation. In particular,
+    /// many event streams can enqueue the same frame with an `Arc` clone.
+    /// Uses the same backpressure as [`send`](Self::send). HTTP/1 over TCP
+    /// writes directly from the allocation.
+    ///
+    /// Cancel safe: if the future is dropped before it returns, the piece
+    /// was not sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same error as [`send`](Self::send) if the body can no longer
+    /// be sent.
+    pub async fn send_shared(&self, piece: std::sync::Arc<[u8]>) -> io::Result<()> {
+        self.send_piece(StreamPiece::Shared(piece)).await
+    }
+
+    async fn send_piece(&self, piece: StreamPiece) -> io::Result<()> {
         if piece.is_empty() {
             return if self.outlet.borrow().closed {
                 Err(not_sent())
@@ -721,6 +756,55 @@ pub(crate) fn channel() -> (BodySender, StreamBody) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pieces_keep_the_allocation_and_wait_for_the_outlet() {
+        use std::{
+            future::Future,
+            sync::Arc,
+            task::{Context, Wake},
+        };
+
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let frame = Arc::<[u8]>::from(&b"event: data\n\n"[..]);
+        let (first, first_stream) = channel();
+        let (second, second_stream) = channel();
+        let waker = Waker::from(Arc::new(Noop));
+        let cx = &mut Context::from_waker(&waker);
+        assert!(std::pin::pin!(first.send_shared(frame.clone()))
+            .as_mut()
+            .poll(cx)
+            .is_ready());
+        assert!(std::pin::pin!(second.send_shared(frame.clone()))
+            .as_mut()
+            .poll(cx)
+            .is_ready());
+
+        {
+            let mut cancelled = std::pin::pin!(first.send_shared(Arc::from(&b"cancelled"[..])));
+            assert!(cancelled.as_mut().poll(cx).is_pending());
+        }
+        for stream in [&first_stream, &second_stream] {
+            assert!(!stream.take_small(&mut Vec::new(), 4096));
+            let Poll::Ready(Next::Piece(StreamPiece::Shared(received))) =
+                stream.poll_next(cx.waker())
+            else {
+                panic!("expected shared piece");
+            };
+            assert!(Arc::ptr_eq(&frame, &received));
+            assert!(stream.poll_next(cx.waker()).is_pending());
+        }
+
+        drop(first_stream);
+        assert!(matches!(
+            std::pin::pin!(first.send_shared(frame)).as_mut().poll(cx),
+            Poll::Ready(Err(_))
+        ));
+    }
 
     /// The fix is a sentence: the message reads "... Fix: <fix>. See <url>".
     #[test]

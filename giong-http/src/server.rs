@@ -270,6 +270,27 @@ pub trait Transport: 'static {
         }
     }
 
+    /// Sends the head and a shared stream piece, adding a closing CRLF
+    /// when chunked. The default writes a contiguous copy. Transports that
+    /// support vectored writes can write the buffer directly.
+    fn write_all_with_shared(
+        &self,
+        mut head: Vec<u8>,
+        bytes: std::sync::Arc<[u8]>,
+        chunked: bool,
+    ) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
+        async move {
+            let len = head.len();
+            head.extend_from_slice(&bytes);
+            if chunked {
+                head.extend_from_slice(b"\r\n");
+            }
+            let (res, mut head) = self.write_all(head).await;
+            head.truncate(len);
+            (res, head)
+        }
+    }
+
     /// Sends all of `head`, then `len` bytes of `file` from `offset`, and
     /// hands `head` back. The server uses it for [`Body::File`].
     ///
@@ -413,6 +434,17 @@ impl Transport for TcpStream {
         (res, into_head(bufs))
     }
 
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        bytes: std::sync::Arc<[u8]>,
+        chunked: bool,
+    ) -> (io::Result<()>, Vec<u8>) {
+        let bufs = shared_write_buffers(&head, bytes, chunked);
+        let (res, _) = TcpStream::write_all_vectored(self, bufs).await;
+        (res, head)
+    }
+
     async fn write_all_with_file(
         &self,
         head: Vec<u8>,
@@ -457,6 +489,17 @@ impl Transport for UnixStream {
         (res, into_head(bufs))
     }
 
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        bytes: std::sync::Arc<[u8]>,
+        chunked: bool,
+    ) -> (io::Result<()>, Vec<u8>) {
+        let bufs = shared_write_buffers(&head, bytes, chunked);
+        let (res, _) = UnixStream::write_all_vectored(self, bufs).await;
+        (res, head)
+    }
+
     async fn close_write(&self) {
         let _ = self.shutdown(Shutdown::Write);
     }
@@ -486,6 +529,17 @@ impl Transport for giong_tls::TlsStream {
         let bufs = vec![Cow::Owned(head), body.into_cow()];
         let (res, bufs) = giong_tls::TlsStream::write_all_vectored(self, bufs).await;
         (res, into_head(bufs))
+    }
+
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        bytes: std::sync::Arc<[u8]>,
+        chunked: bool,
+    ) -> (io::Result<()>, Vec<u8>) {
+        let bufs = shared_write_buffers(&head, bytes, chunked);
+        let (res, _) = giong_tls::TlsStream::write_all_vectored(self, bufs).await;
+        (res, head)
     }
 
     async fn write_all_with_file(
@@ -3188,6 +3242,23 @@ where
 }
 
 /// The head buffer back from a vectored write of `[head, body]`.
+fn shared_write_buffers(
+    head: &[u8],
+    bytes: std::sync::Arc<[u8]>,
+    chunked: bool,
+) -> Vec<std::sync::Arc<[u8]>> {
+    use std::sync::{Arc, OnceLock};
+
+    static CRLF: OnceLock<Arc<[u8]>> = OnceLock::new();
+    let mut bufs = Vec::with_capacity(2 + usize::from(chunked));
+    bufs.push(Arc::from(head));
+    bufs.push(bytes);
+    if chunked {
+        bufs.push(CRLF.get_or_init(|| Arc::from(&b"\r\n"[..])).clone());
+    }
+    bufs
+}
+
 fn into_head(mut bufs: Vec<Cow<'static, [u8]>>) -> Vec<u8> {
     match bufs.swap_remove(0) {
         Cow::Owned(head) => head,
@@ -4163,14 +4234,30 @@ impl<T: Transport> Conn<T> {
                         push_hex(&mut self.out, piece.len());
                         self.out.extend_from_slice(b"\r\n");
                     }
-                    if piece.len() >= SEPARATE_BODY_AT {
-                        // Sent from where it is.
-                        self.body = Body::Owned(piece);
-                        open = chunked;
-                    } else {
-                        self.out.extend_from_slice(&piece);
-                        if chunked {
-                            self.out.extend_from_slice(b"\r\n");
+                    match piece {
+                        crate::body::StreamPiece::Shared(bytes) => {
+                            let out = mem::take(&mut self.out);
+                            let conn = &*self;
+                            let wrote = HeapFuture::with(|| {
+                                until_stalled(
+                                    conn,
+                                    conn.stream.write_all_with_shared(out, bytes, chunked),
+                                )
+                            })
+                            .await;
+                            self.finish_write(wrote)?;
+                        }
+                        crate::body::StreamPiece::Owned(bytes)
+                            if bytes.len() >= SEPARATE_BODY_AT =>
+                        {
+                            self.body = Body::Owned(bytes);
+                            open = chunked;
+                        }
+                        crate::body::StreamPiece::Owned(bytes) => {
+                            self.out.extend_from_slice(&bytes);
+                            if chunked {
+                                self.out.extend_from_slice(b"\r\n");
+                            }
                         }
                     }
                 }
@@ -4941,6 +5028,10 @@ impl<T: Transport> Conn<T> {
                 }
             }
         };
+        self.finish_write(wrote)
+    }
+
+    fn finish_write(&mut self, wrote: Option<(io::Result<()>, Vec<u8>)>) -> Result<(), End> {
         match wrote {
             Some((Ok(()), mut out)) => {
                 out.clear();
